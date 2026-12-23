@@ -302,6 +302,13 @@ on:
           - "39 (2026-12)"
           - "lts (6.18.68)"
 
+      # ==================== 内核源码提交 ====================
+      kernel_commit:
+        description: "内核源码提交（可选）：kernel/common 的 commit SHA（7~40 位）或 tag。填写后内核源码检出到该提交，取代上面子版本/安全补丁级别解析出的月度分支 HEAD；子版本仍用于决定 Android 版本与 SUSFS 主补丁选择。留空=按子版本自动解析。"
+        required: false
+        type: string
+        default: ""
+
       # ==================== KernelSU 配置 ====================
       kernelsu_variant:
         description: "KernelSU 变体"
@@ -406,6 +413,18 @@ on:
         required: false
         type: boolean
         default: false
+
+      # ==================== 自定义外部模块 ====================
+      use_custom_external_modules:
+        description: "启用自定义外部模块注入（模块仓库根目录需提供 setup.sh）"
+        required: false
+        type: boolean
+        default: false
+      custom_external_modules:
+        description: "自定义外部模块（链接;阶段，用 | 分隔多个，如 https://github.com/user/mod;after_patch|https://github.com/user/mod2;before_build）"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   resolve-version:
@@ -594,6 +613,10 @@ jobs:
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
       droidspaces_ntsync: ${{ contains(inputs.droidspaces, 'NTSync') }}
       artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
+      # 内核源码检出到用户指定的 kernel/common 提交（留空则按子版本解析出的分支）
+      kernel_commit: ${{ inputs.kernel_commit || '' }}
+      use_custom_external_modules: ${{ inputs.use_custom_external_modules || false }}
+      custom_external_modules: ${{ inputs.custom_external_modules || '' }}
 
   # 先拉取官方最新上传的 Manager 构建并输出其提交 SHA，供内核构建对齐
   get-ksu-manager:

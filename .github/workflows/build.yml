@@ -118,6 +118,25 @@ on:
         type: boolean
         default: false
 
+      # ==================== 内核源码提交 ====================
+      kernel_commit:
+        description: "内核源码自定义提交（可选）：kernel/common 的 commit SHA（7~40 位）或 tag。填写后内核源码检出到该提交，取代按子版本/安全补丁级别解析出的月度分支 HEAD；Android 版本与内核版本仍需选择，用于决定 SUSFS 主补丁命名与产物命名。留空则沿用分支/tag 解析。"
+        required: false
+        type: string
+        default: ""
+
+      # ==================== 自定义外部模块 ====================
+      use_custom_external_modules:
+        description: "启用自定义外部模块注入（模块仓库根目录需提供 setup.sh）"
+        required: false
+        type: boolean
+        default: false
+      custom_external_modules:
+        description: "自定义外部模块（链接;阶段，用 | 分隔多个，如 https://github.com/user/mod;after_patch|https://github.com/user/mod2;before_build）"
+        required: false
+        type: string
+        default: ""
+
 jobs:
   build-kernel:
     name: "${{ inputs.kernel_version }}.${{ inputs.display_sub || inputs.sub_level }}-${{ inputs.android_version }}-${{ inputs.os_patch_level }}-${{ inputs.ksu_variant }}"
@@ -154,6 +173,9 @@ jobs:
           echo "Droidspaces   : ${{ inputs.droidspaces }}"
           echo "NTSync        : ${{ inputs.droidspaces_ntsync }}"
           echo "产物上传模式  : ${{ inputs.artifact_upload_mode }}"
+          echo "自定义注入    : ${{ inputs.use_custom_external_modules && '开启' || '关闭' }}"
+          echo "外部模块      : ${{ inputs.custom_external_modules || '无' }}"
+          echo "源码提交      : ${{ inputs.kernel_commit || '自动（按补丁级别分支）' }}"
           echo "========================================"
 
       - name: 清理磁盘空间
@@ -194,6 +216,7 @@ jobs:
           MKBOOTIMG=$GITHUB_WORKSPACE/mkbootimg/mkbootimg.py
           UNPACK_BOOTIMG=$GITHUB_WORKSPACE/mkbootimg/unpack_bootimg.py
           BOOT_SIGN_KEY_PATH=$GITHUB_WORKSPACE/kernel-build-tools/linux-x86/share/avb/testkey_rsa2048.pem
+          CUSTOM_EXTERNAL_MODULES_MANIFEST=$GITHUB_WORKSPACE/custom_external_modules.tsv
           EOF
 
           mkdir -p "$GITHUB_WORKSPACE/git-repo"
@@ -311,6 +334,117 @@ jobs:
           echo "使用当前仓库补丁目录: $ZZH_PATCHES"
           clone_with_retry https://github.com/Numbersf/Action-Build.git Action-Build --depth=1
 
+      - name: 克隆自定义外部模块
+        if: inputs.use_custom_external_modules
+        env:
+          CUSTOM_EXTERNAL_MODULES: ${{ inputs.custom_external_modules }}
+        run: |
+          set -euo pipefail
+
+          trim() {
+            sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+          }
+
+          normalize_stage() {
+            local raw="$1"
+            local stage
+            stage=$(printf '%s' "$raw" | tr '[:upper:] -' '[:lower:]__')
+            case "$stage" in
+              after_patch)
+                printf '%s\n' "after_patch"
+                ;;
+              before_build|befor_build)
+                printf '%s\n' "before_build"
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          # 外部模块仓库托管在第三方站点，瞬时网络错误常见；失败后清理残留并重试 3 次
+          clone_module() {
+            local repository="$1" destination="$2"
+            local attempt delay rc=1
+            for attempt in 1 2 3; do
+              echo "克隆 $repository（第 $attempt/3 次）..."
+              rm -rf -- "$destination" || return 1
+              if git clone --depth 1 "$repository" "$destination"; then
+                return 0
+              else
+                rc=$?
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                delay=$((10 * attempt + RANDOM % 10))
+                echo "::warning::克隆 $repository 失败（退出码 $rc），${delay} 秒后重试"
+                sleep "$delay" || return 1
+              fi
+            done
+            rm -rf -- "$destination" || return 1
+            echo "克隆 $repository 失败，已用尽 3 次尝试（退出码 $rc）" >&2
+            return "$rc"
+          }
+
+          modules_input="$(printf '%s' "$CUSTOM_EXTERNAL_MODULES" | tr -d '\r')"
+          manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
+          : > "$manifest"
+
+          if [ -z "$(printf '%s' "$modules_input" | trim)" ]; then
+            echo "已启用自定义外部模块，但未配置模块字符串，跳过克隆。"
+            exit 0
+          fi
+
+          IFS='|' read -r -a module_blocks <<< "$modules_input"
+          index=0
+          for block in "${module_blocks[@]}"; do
+            block="$(printf '%s' "$block" | trim)"
+            [ -n "$block" ] || continue
+
+            if [[ "$block" != *";"* ]]; then
+              echo "::error::自定义外部模块格式错误，缺少分号: $block"
+              exit 1
+            fi
+
+            repo_url="$(printf '%s' "${block%%;*}" | trim)"
+            stage_raw="$(printf '%s' "${block#*;}" | trim)"
+
+            if [ -z "$repo_url" ] || [ -z "$stage_raw" ]; then
+              echo "::error::自定义外部模块格式错误，链接或阶段为空: $block"
+              exit 1
+            fi
+
+            case "$repo_url" in
+              http://*|https://*|git://*|ssh://*|git@*) ;;
+              *)
+                echo "::error::自定义外部模块链接不支持: $repo_url"
+                exit 1
+                ;;
+            esac
+
+            if ! stage="$(normalize_stage "$stage_raw")"; then
+              echo "::error::自定义外部模块阶段不支持: $stage_raw（仅支持 after_patch / before_build）"
+              exit 1
+            fi
+
+            index=$((index + 1))
+            repo_name="${repo_url##*/}"
+            repo_name="${repo_name%.git}"
+            repo_name="$(printf '%s' "$repo_name" | sed 's/[^A-Za-z0-9._-]/_/g')"
+            [ -n "$repo_name" ] || repo_name="module"
+            module_dir="$GITHUB_WORKSPACE/custom_external_module_$(printf '%02d' "$index")-$repo_name"
+
+            echo "克隆自定义外部模块 #$index ($stage): $repo_url"
+            clone_module "$repo_url" "$module_dir"
+            printf '%s\t%s\t%s\n' "$stage" "$module_dir" "$repo_url" >> "$manifest"
+          done
+
+          if [ ! -s "$manifest" ]; then
+            echo "未解析到有效自定义外部模块。"
+          else
+            echo "自定义外部模块清单:"
+            cut -f1,3 "$manifest"
+          fi
+
       - name: 初始化并同步内核源码
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
@@ -382,6 +516,47 @@ jobs:
 
           echo "REMOTE_BRANCH=$REMOTE_BRANCH" >> $GITHUB_ENV
 
+          # 自定义内核源码提交：填写后把 kernel/common 检出到该 commit / tag，
+          # 取代按 FORMATTED_BRANCH 解析出的分支 HEAD。manifest 分支保持不变，
+          # build/kernel 等其余项目仍按原 revision 同步，因此 Android 版本与内核
+          # 版本仍需选择（决定 SUSFS 主补丁命名与产物命名）。
+          KERNEL_COMMIT="$(printf '%s' "${{ inputs.kernel_commit }}" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [ -z "$KERNEL_COMMIT" ]; then
+            echo "未指定内核源码提交，沿用分支检出: ${FORMATTED_BRANCH}"
+            exit 0
+          fi
+
+          if [[ "$KERNEL_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "$KERNEL_COMMIT" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            :
+          else
+            echo "::error::内核源码提交格式不合法: $KERNEL_COMMIT（仅接受 commit SHA 或 tag 名）"
+            exit 1
+          fi
+
+          echo "==> 内核源码检出到指定提交: $KERNEL_COMMIT"
+          if ! git -C common fetch --force --no-tags --depth 1 origin "$KERNEL_COMMIT"; then
+            # 浅深度抓取失败（服务端拒绝按任意 SHA 抓取，或目标对象不在浅历史内）时
+            # 回退完整历史抓取；限时 25 分钟，防止上游连接停滞挂满 job 时限
+            echo "::warning::按浅深度抓取 $KERNEL_COMMIT 失败，回退完整历史抓取（最多 25 分钟）"
+            if ! timeout --kill-after=60 25m git -C common fetch --force --no-tags origin "$KERNEL_COMMIT"; then
+              echo "::error::无法从 kernel/common 获取提交 $KERNEL_COMMIT：请确认它属于 kernel/common，或改用该提交对应的 tag / 月度分支"
+              exit 1
+            fi
+          fi
+
+          if ! git -C common checkout --quiet --detach FETCH_HEAD; then
+            echo "::error::检出内核源码提交 $KERNEL_COMMIT 失败"
+            exit 1
+          fi
+
+          KERNEL_COMMIT_RESOLVED="$(git -C common rev-parse HEAD)"
+          {
+            echo "KERNEL_COMMIT_RESOLVED=$KERNEL_COMMIT_RESOLVED"
+            echo "KERNEL_COMMIT_USED=1"
+          } >> "$GITHUB_ENV"
+          echo "内核源码已检出: $KERNEL_COMMIT -> $(git -C common log -1 --format='%h %cd %s' --date=short)"
+          echo "内核源码提交实际 SHA: $KERNEL_COMMIT_RESOLVED"
+
       - name: 提取实际子版本号
         run: |
           ACTUAL_SUBLEVEL="${{ inputs.sub_level }}"
@@ -391,15 +566,33 @@ jobs:
           fi
           echo "ACTUAL_SUBLEVEL=$ACTUAL_SUBLEVEL" >> $GITHUB_ENV
           echo "实际子版本号: $ACTUAL_SUBLEVEL"
-          if [[ "${{ inputs.sub_level }}" == "X" ]]; then
+
+          # 指定内核源码提交时，SUBLEVEL 取自该提交而不是月度分支解析结果：
+          # 产物命名同样改用实际子版本号，避免产物名与真实内核版本不一致
+          if [[ "${{ inputs.sub_level }}" == "X" ]] || [[ -n "${KERNEL_COMMIT_USED:-}" ]]; then
             CONFIG="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${ACTUAL_SUBLEVEL}"
             echo "CONFIG=$CONFIG" >> $GITHUB_ENV
             NAME_SUBLEVEL="$ACTUAL_SUBLEVEL"
-            echo "LTS 构建: 产物命名使用实际子版本号 $ACTUAL_SUBLEVEL"
+            if [[ "${{ inputs.sub_level }}" == "X" ]]; then
+              echo "LTS 构建: 产物命名使用实际子版本号 $ACTUAL_SUBLEVEL"
+            else
+              echo "自定义提交构建: 产物命名使用提交内实际子版本号 $ACTUAL_SUBLEVEL"
+            fi
           else
             NAME_SUBLEVEL="${{ inputs.sub_level }}"
           fi
           echo "NAME_SUBLEVEL=$NAME_SUBLEVEL" >> $GITHUB_ENV
+
+          # 提交所属内核系列与所选内核版本不一致时提醒：SUSFS 主补丁、ZRAM 补丁栈
+          # 与虚拟化补丁都按所选内核版本派发，跨系列提交通常编译不过
+          if [[ -n "${KERNEL_COMMIT_USED:-}" ]] && [[ -f "$KERNEL_ROOT/common/Makefile" ]]; then
+            MK_VERSION=$(awk '/^VERSION = /{print $3; exit}' "$KERNEL_ROOT/common/Makefile")
+            MK_PATCHLEVEL=$(awk '/^PATCHLEVEL = /{print $3; exit}' "$KERNEL_ROOT/common/Makefile")
+            MK_SERIES="${MK_VERSION}.${MK_PATCHLEVEL}"
+            if [[ "$MK_SERIES" != "." && "$MK_SERIES" != "${{ inputs.kernel_version }}" ]]; then
+              echo "::warning title=内核源码提交::该提交的内核系列为 ${MK_SERIES}，与所选内核版本 ${{ inputs.kernel_version }} 不一致；SUSFS / ZRAM / 虚拟化补丁都按所选版本派发，跨系列提交大概率编译失败。"
+            fi
+          fi
 
       # 以同步后的实际 SUBLEVEL 判断，避免对已包含上游修复的 LTS 重复打补丁
       - name: 自动应用 CVE-2026-43499 rtmutex 修复链
@@ -1678,6 +1871,74 @@ jobs:
           echo "::error::Re-Kernel 集成失败"
           exit 1
 
+      - name: 执行自定义外部模块 (after_patch)
+        if: inputs.use_custom_external_modules
+        env:
+          CUSTOM_EXTERNAL_MODULE_STAGE: after_patch
+          ABK_BUILD_ANDROID_VERSION: ${{ inputs.android_version }}
+          ABK_BUILD_KERNEL_VERSION: ${{ inputs.kernel_version }}
+          ABK_BUILD_SUB_LEVEL: ${{ inputs.sub_level }}
+          ABK_BUILD_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+          ABK_BUILD_REVISION: ${{ inputs.revision }}
+          ABK_BUILD_KSU_VARIANT: ${{ inputs.ksu_variant }}
+          # 本仓库没有 ksu_branch 入参，用构建通道（正式 / 最新）作为等价标识
+          ABK_BUILD_KSU_BRANCH: ${{ inputs.build_channel }}
+          ABK_BUILD_KSU_COMMIT: ${{ inputs.ksu_commit }}
+          ABK_BUILD_VERSION: ${{ inputs.version }}
+          ABK_BUILD_TIME: ${{ inputs.build_time }}
+          # 本仓库的虚拟化能力即 Droidspaces 槽位
+          ABK_BUILD_VIRTUALIZATION_SUPPORT: ${{ inputs.droidspaces }}
+          ABK_BUILD_ZRAM_EXTRA_ALGOS: ""
+          # 本仓库支持把内核源码固定到 kernel/common 的指定提交
+          ABK_BUILD_KERNEL_COMMIT: ${{ inputs.kernel_commit }}
+          ABK_FEATURE_USE_ZRAM: ${{ inputs.use_zram }}
+          ABK_FEATURE_USE_BBG: ${{ inputs.use_bbg }}
+          # 本仓库没有 DDK 防格机 LSM 选项
+          ABK_FEATURE_USE_DDK: false
+          ABK_FEATURE_USE_NTSYNC: ${{ inputs.droidspaces_ntsync }}
+          ABK_FEATURE_USE_NETWORKING: ${{ inputs.use_net_enhance }}
+          ABK_FEATURE_USE_KPM: ${{ inputs.use_kpm }}
+          ABK_FEATURE_USE_REKERNEL: ${{ inputs.use_rekernel }}
+          ABK_FEATURE_USE_NOMOUNT: ${{ inputs.use_nomount }}
+          ABK_FEATURE_CVE_2026_43499: ${{ inputs.cve_2026_43499_patch }}
+          ABK_FEATURE_ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          ABK_FEATURE_SUPP_OP: ${{ inputs.supp_op }}
+          # 本仓库 ZRAM 没有「完整算法」开关
+          ABK_FEATURE_ZRAM_FULL_ALGO: false
+        run: |
+          set -euo pipefail
+
+          manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
+          if [ ! -s "$manifest" ]; then
+            echo "未找到自定义外部模块清单，跳过 $CUSTOM_EXTERNAL_MODULE_STAGE。"
+            exit 0
+          fi
+
+          executed=0
+          while IFS=$'\t' read -r stage module_dir repo_url; do
+            [ "$stage" = "$CUSTOM_EXTERNAL_MODULE_STAGE" ] || continue
+
+            setup="$module_dir/setup.sh"
+            if [ ! -f "$setup" ]; then
+              echo "::error::自定义外部模块缺少入口文件 setup.sh: $repo_url ($module_dir)"
+              exit 1
+            fi
+
+            chmod +x "$setup"
+            echo "::group::执行自定义外部模块 [$stage] $repo_url"
+            (
+              cd "$module_dir"
+              bash "$setup"
+            )
+            echo "::endgroup::"
+            executed=$((executed + 1))
+          done < "$manifest"
+
+          if [ "$executed" -eq 0 ]; then
+            echo "没有配置 $CUSTOM_EXTERNAL_MODULE_STAGE 阶段的自定义外部模块。"
+          fi
+
+
       - name: 配置内核选项
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
@@ -1931,6 +2192,73 @@ jobs:
             fi
           fi
           
+      - name: 执行自定义外部模块 (before_build)
+        if: inputs.use_custom_external_modules
+        env:
+          CUSTOM_EXTERNAL_MODULE_STAGE: before_build
+          ABK_BUILD_ANDROID_VERSION: ${{ inputs.android_version }}
+          ABK_BUILD_KERNEL_VERSION: ${{ inputs.kernel_version }}
+          ABK_BUILD_SUB_LEVEL: ${{ inputs.sub_level }}
+          ABK_BUILD_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+          ABK_BUILD_REVISION: ${{ inputs.revision }}
+          ABK_BUILD_KSU_VARIANT: ${{ inputs.ksu_variant }}
+          # 本仓库没有 ksu_branch 入参，用构建通道（正式 / 最新）作为等价标识
+          ABK_BUILD_KSU_BRANCH: ${{ inputs.build_channel }}
+          ABK_BUILD_KSU_COMMIT: ${{ inputs.ksu_commit }}
+          ABK_BUILD_VERSION: ${{ inputs.version }}
+          ABK_BUILD_TIME: ${{ inputs.build_time }}
+          # 本仓库的虚拟化能力即 Droidspaces 槽位
+          ABK_BUILD_VIRTUALIZATION_SUPPORT: ${{ inputs.droidspaces }}
+          ABK_BUILD_ZRAM_EXTRA_ALGOS: ""
+          # 本仓库支持把内核源码固定到 kernel/common 的指定提交
+          ABK_BUILD_KERNEL_COMMIT: ${{ inputs.kernel_commit }}
+          ABK_FEATURE_USE_ZRAM: ${{ inputs.use_zram }}
+          ABK_FEATURE_USE_BBG: ${{ inputs.use_bbg }}
+          # 本仓库没有 DDK 防格机 LSM 选项
+          ABK_FEATURE_USE_DDK: false
+          ABK_FEATURE_USE_NTSYNC: ${{ inputs.droidspaces_ntsync }}
+          ABK_FEATURE_USE_NETWORKING: ${{ inputs.use_net_enhance }}
+          ABK_FEATURE_USE_KPM: ${{ inputs.use_kpm }}
+          ABK_FEATURE_USE_REKERNEL: ${{ inputs.use_rekernel }}
+          ABK_FEATURE_USE_NOMOUNT: ${{ inputs.use_nomount }}
+          ABK_FEATURE_CVE_2026_43499: ${{ inputs.cve_2026_43499_patch }}
+          ABK_FEATURE_ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          ABK_FEATURE_SUPP_OP: ${{ inputs.supp_op }}
+          # 本仓库 ZRAM 没有「完整算法」开关
+          ABK_FEATURE_ZRAM_FULL_ALGO: false
+        run: |
+          set -euo pipefail
+
+          manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
+          if [ ! -s "$manifest" ]; then
+            echo "未找到自定义外部模块清单，跳过 $CUSTOM_EXTERNAL_MODULE_STAGE。"
+            exit 0
+          fi
+
+          executed=0
+          while IFS=$'\t' read -r stage module_dir repo_url; do
+            [ "$stage" = "$CUSTOM_EXTERNAL_MODULE_STAGE" ] || continue
+
+            setup="$module_dir/setup.sh"
+            if [ ! -f "$setup" ]; then
+              echo "::error::自定义外部模块缺少入口文件 setup.sh: $repo_url ($module_dir)"
+              exit 1
+            fi
+
+            chmod +x "$setup"
+            echo "::group::执行自定义外部模块 [$stage] $repo_url"
+            (
+              cd "$module_dir"
+              bash "$setup"
+            )
+            echo "::endgroup::"
+            executed=$((executed + 1))
+          done < "$manifest"
+
+          if [ "$executed" -eq 0 ]; then
+            echo "没有配置 $CUSTOM_EXTERNAL_MODULE_STAGE 阶段的自定义外部模块。"
+          fi
+
       - name: 编译内核
         id: compile_kernel
         uses: nick-fields/retry@v4
