@@ -303,8 +303,8 @@ on:
           - "lts (6.18.68)"
 
       # ==================== 内核源码提交 ====================
-      kernel_commit:
-        description: "内核源码提交（可选）：kernel/common 的 commit SHA（7~40 位）或 tag。填写后内核源码检出到该提交，取代上面子版本/安全补丁级别解析出的月度分支 HEAD；子版本仍用于决定 Android 版本与 SUSFS 主补丁选择。留空=按子版本自动解析。"
+      kernel_commit_override:
+        description: "可选：覆盖 LTS 内核提交（完整40位 SHA，留空跟随最新）"
         required: false
         type: string
         default: ""
@@ -602,7 +602,7 @@ jobs:
       droidspaces_ntsync: ${{ contains(inputs.droidspaces, 'NTSync') }}
       artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
       # 内核源码检出到用户指定的 kernel/common 提交（留空则按子版本解析出的分支）
-      kernel_commit: ${{ inputs.kernel_commit || '' }}
+      kernel_commit_override: ${{ inputs.kernel_commit_override || '' }}
       use_custom_external_modules: ${{ inputs.use_custom_external_modules || false }}
       custom_external_modules: ${{ inputs.custom_external_modules || '' }}
 

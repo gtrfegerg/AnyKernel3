@@ -119,11 +119,11 @@ on:
         default: false
 
       # ==================== 内核源码提交 ====================
-      kernel_commit:
-        description: "内核源码自定义提交（可选）：kernel/common 的 commit SHA（7~40 位）或 tag。填写后内核源码检出到该提交，取代按子版本/安全补丁级别解析出的月度分支 HEAD；Android 版本与内核版本仍需选择，用于决定 SUSFS 主补丁命名与产物命名。留空则沿用分支/tag 解析。"
+      kernel_commit_override:
+        description: "可选：覆盖 LTS 内核提交（完整40位 SHA，不固定填 none）"
         required: false
         type: string
-        default: ""
+        default: "none"
 
       # ==================== 自定义外部模块 ====================
       use_custom_external_modules:
@@ -175,7 +175,7 @@ jobs:
           echo "产物上传模式  : ${{ inputs.artifact_upload_mode }}"
           echo "自定义注入    : ${{ inputs.use_custom_external_modules && '开启' || '关闭' }}"
           echo "外部模块      : ${{ inputs.custom_external_modules || '无' }}"
-          echo "源码提交      : ${{ inputs.kernel_commit || '自动（按补丁级别分支）' }}"
+          echo "源码提交      : ${{ inputs.kernel_commit_override != 'none' && inputs.kernel_commit_override || '自动（按补丁级别分支）' }}"
           echo "========================================"
 
       - name: 清理磁盘空间
@@ -516,46 +516,30 @@ jobs:
 
           echo "REMOTE_BRANCH=$REMOTE_BRANCH" >> $GITHUB_ENV
 
-          # 自定义内核源码提交：填写后把 kernel/common 检出到该 commit / tag，
+          # 自定义内核源码提交：填写后把 kernel/common 检出到该提交，
           # 取代按 FORMATTED_BRANCH 解析出的分支 HEAD。manifest 分支保持不变，
           # build/kernel 等其余项目仍按原 revision 同步，因此 Android 版本与内核
           # 版本仍需选择（决定 SUSFS 主补丁命名与产物命名）。
-          KERNEL_COMMIT="$(printf '%s' "${{ inputs.kernel_commit }}" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-          if [ -z "$KERNEL_COMMIT" ]; then
-            echo "未指定内核源码提交，沿用分支检出: ${FORMATTED_BRANCH}"
-            exit 0
-          fi
+          KERNEL_COMMIT_OVERRIDE="${{ inputs.kernel_commit_override }}"
+          if [ -n "${KERNEL_COMMIT_OVERRIDE:-}" ] && [ "$KERNEL_COMMIT_OVERRIDE" != "none" ]; then
+            echo "检测到自定义内核提交，准备直接拉取并切换到: $KERNEL_COMMIT_OVERRIDE"
+            git -C common config user.name "BuildBot"
+            git -C common config user.email "BuildBot@localhost"
 
-          if [[ "$KERNEL_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "$KERNEL_COMMIT" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
-            :
-          else
-            echo "::error::内核源码提交格式不合法: $KERNEL_COMMIT（仅接受 commit SHA 或 tag 名）"
-            exit 1
-          fi
-
-          echo "==> 内核源码检出到指定提交: $KERNEL_COMMIT"
-          if ! git -C common fetch --force --no-tags --depth 1 origin "$KERNEL_COMMIT"; then
-            # 浅深度抓取失败（服务端拒绝按任意 SHA 抓取，或目标对象不在浅历史内）时
-            # 回退完整历史抓取；限时 25 分钟，防止上游连接停滞挂满 job 时限
-            echo "::warning::按浅深度抓取 $KERNEL_COMMIT 失败，回退完整历史抓取（最多 25 分钟）"
-            if ! timeout --kill-after=60 25m git -C common fetch --force --no-tags origin "$KERNEL_COMMIT"; then
-              echo "::error::无法从 kernel/common 获取提交 $KERNEL_COMMIT：请确认它属于 kernel/common，或改用该提交对应的 tag / 月度分支"
-              exit 1
+            if ! git -C common cat-file -e "${KERNEL_COMMIT_OVERRIDE}^{commit}" 2>/dev/null; then
+              echo "浅抓取目标提交，不下载完整历史..."
+              git -C common fetch --depth=1 https://android.googlesource.com/kernel/common "$KERNEL_COMMIT_OVERRIDE" 2>/dev/null \
+                || git -C common fetch --depth=200 https://android.googlesource.com/kernel/common "$FORMATTED_BRANCH" 2>/dev/null \
+                || git -C common fetch --depth=200 origin "$FORMATTED_BRANCH" 2>/dev/null \
+                || git -C common fetch --unshallow 2>/dev/null \
+                || true
             fi
-          fi
 
-          if ! git -C common checkout --quiet --detach FETCH_HEAD; then
-            echo "::error::检出内核源码提交 $KERNEL_COMMIT 失败"
-            exit 1
+            git -C common checkout "$KERNEL_COMMIT_OVERRIDE"
+            echo "已切换内核源码到: $(git -C common rev-parse HEAD)"
+            # 供后续「提取实际子版本号」步骤沿用：产物命名改用提交内的真实 SUBLEVEL
+            echo "KERNEL_COMMIT_USED=1" >> "$GITHUB_ENV"
           fi
-
-          KERNEL_COMMIT_RESOLVED="$(git -C common rev-parse HEAD)"
-          {
-            echo "KERNEL_COMMIT_RESOLVED=$KERNEL_COMMIT_RESOLVED"
-            echo "KERNEL_COMMIT_USED=1"
-          } >> "$GITHUB_ENV"
-          echo "内核源码已检出: $KERNEL_COMMIT -> $(git -C common log -1 --format='%h %cd %s' --date=short)"
-          echo "内核源码提交实际 SHA: $KERNEL_COMMIT_RESOLVED"
 
       - name: 提取实际子版本号
         run: |
@@ -1890,7 +1874,7 @@ jobs:
           ABK_BUILD_VIRTUALIZATION_SUPPORT: ${{ inputs.droidspaces }}
           ABK_BUILD_ZRAM_EXTRA_ALGOS: ""
           # 本仓库支持把内核源码固定到 kernel/common 的指定提交
-          ABK_BUILD_KERNEL_COMMIT: ${{ inputs.kernel_commit }}
+          ABK_BUILD_KERNEL_COMMIT: ${{ inputs.kernel_commit_override }}
           ABK_FEATURE_USE_ZRAM: ${{ inputs.use_zram }}
           ABK_FEATURE_USE_BBG: ${{ inputs.use_bbg }}
           # 本仓库没有 DDK 防格机 LSM 选项
@@ -2211,7 +2195,7 @@ jobs:
           ABK_BUILD_VIRTUALIZATION_SUPPORT: ${{ inputs.droidspaces }}
           ABK_BUILD_ZRAM_EXTRA_ALGOS: ""
           # 本仓库支持把内核源码固定到 kernel/common 的指定提交
-          ABK_BUILD_KERNEL_COMMIT: ${{ inputs.kernel_commit }}
+          ABK_BUILD_KERNEL_COMMIT: ${{ inputs.kernel_commit_override }}
           ABK_FEATURE_USE_ZRAM: ${{ inputs.use_zram }}
           ABK_FEATURE_USE_BBG: ${{ inputs.use_bbg }}
           # 本仓库没有 DDK 防格机 LSM 选项
