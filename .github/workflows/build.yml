@@ -174,8 +174,8 @@ jobs:
           echo "NTSync        : ${{ inputs.droidspaces_ntsync }}"
           echo "产物上传模式  : ${{ inputs.artifact_upload_mode }}"
           echo "自定义注入    : ${{ inputs.use_custom_external_modules && '开启' || '关闭' }}"
-          echo "外部模块      : ${{ inputs.custom_external_modules || '无' }}"
-          echo "源码提交      : ${{ inputs.kernel_commit_override != 'none' && inputs.kernel_commit_override || '自动（按补丁级别分支）' }}"
+          echo "外部模块      : ${{ inputs.custom_external_modules || '无'}}"
+          echo "源码提交      : ${{ inputs.kernel_commit_override || '自动（按补丁级别分支）' }}"
           echo "========================================"
 
       - name: 清理磁盘空间
@@ -521,22 +521,48 @@ jobs:
           # build/kernel 等其余项目仍按原 revision 同步，因此 Android 版本与内核
           # 版本仍需选择（决定 SUSFS 主补丁命名与产物命名）。
           KERNEL_COMMIT_OVERRIDE="${{ inputs.kernel_commit_override }}"
-          if [ -n "${KERNEL_COMMIT_OVERRIDE:-}" ] && [ "$KERNEL_COMMIT_OVERRIDE" != "none" ]; then
-            echo "检测到自定义内核提交，准备直接拉取并切换到: $KERNEL_COMMIT_OVERRIDE"
+          if [ -n "${KERNEL_COMMIT_OVERRIDE:-}" ]; then
+            echo "检测到自定义内核提交，准备切换到: $KERNEL_COMMIT_OVERRIDE"
             git -C common config user.name "BuildBot"
             git -C common config user.email "BuildBot@localhost"
-
-            if ! git -C common cat-file -e "${KERNEL_COMMIT_OVERRIDE}^{commit}" 2>/dev/null; then
-              echo "浅抓取目标提交，不下载完整历史..."
-              git -C common fetch --depth=1 https://android.googlesource.com/kernel/common "$KERNEL_COMMIT_OVERRIDE" 2>/dev/null \
-                || git -C common fetch --depth=200 https://android.googlesource.com/kernel/common "$FORMATTED_BRANCH" 2>/dev/null \
-                || git -C common fetch --depth=200 origin "$FORMATTED_BRANCH" 2>/dev/null \
-                || git -C common fetch --unshallow 2>/dev/null \
-                || true
+            KERNEL_COMMON_URL="https://android.googlesource.com/kernel/common"
+            commit_exists() {
+            git -C common cat-file -e "${KERNEL_COMMIT_OVERRIDE}^{commit}" 2>/dev/null
+            }
+            # 1) 尝试直接按 SHA/tag 浅抓取
+            if ! commit_exists; then
+              echo "尝试按提交/标签浅抓取: $KERNEL_COMMIT_OVERRIDE"
+              git -C common fetch --force --no-tags --depth=1 \
+                "$KERNEL_COMMON_URL" "$KERNEL_COMMIT_OVERRIDE" 2>/dev/null || true
             fi
-
-            git -C common checkout "$KERNEL_COMMIT_OVERRIDE"
-            echo "已切换内核源码到: $(git -C common rev-parse HEAD)"
+            # 2) repo 管理的 common 没有 origin 远程，按分支递增浅抓取
+            if ! commit_exists; then
+              echo "::warning::直接浅抓取未命中，按分支递增深度抓取: $FORMATTED_BRANCH"
+              for depth in 50 200 1000 5000; do
+                echo "按分支浅抓取: $FORMATTED_BRANCH (depth=${depth})"
+                git -C common fetch --force --no-tags --depth="$depth" \
+                  "$KERNEL_COMMON_URL" "$FORMATTED_BRANCH" 2>/dev/null || true
+                if commit_exists; then
+                  echo "已在 depth=${depth} 内找到目标提交"
+                  break
+                fi
+              done
+            fi
+            # 3) 仍找不到时限时完整抓取兜底，避免挂满 job
+            if ! commit_exists; then
+              echo "::warning::递增浅抓取仍未命中，尝试限时完整抓取（最多 20 分钟）"
+              timeout --kill-after=60 20m git -C common fetch --force --no-tags \
+                "$KERNEL_COMMON_URL" "$FORMATTED_BRANCH" 2>/dev/null || true
+            fi
+            if ! commit_exists; then
+              echo "::error::无法从 kernel/common 获取提交 $KERNEL_COMMIT_OVERRIDE：请确认它属于 ${FORMATTED_BRANCH} 分支，或改用对应 tag / 月度分支"
+              exit 1
+            fi
+            if ! git -C common checkout --quiet --detach "$KERNEL_COMMIT_OVERRIDE"; then
+              echo "::error::检出内核源码提交 $KERNEL_COMMIT_OVERRIDE 失败"
+              exit 1
+            fi
+            echo "已切换内核源码到: $(git -C common rev-parse HEAD)"  
             # 供后续「提取实际子版本号」步骤沿用：产物命名改用提交内的真实 SUBLEVEL
             echo "KERNEL_COMMIT_USED=1" >> "$GITHUB_ENV"
           fi
