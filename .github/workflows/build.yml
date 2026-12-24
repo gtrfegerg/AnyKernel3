@@ -164,7 +164,7 @@ jobs:
       CCACHE_NOHASHDIR: "true"
       CCACHE_HARDLINK: "true"
 
-    steps:
+      steps:
       - name: 构建信息摘要
         run: |
           echo "========================================"
