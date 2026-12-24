@@ -66,19 +66,19 @@ on:
 
       # ==================== 功能开关 ====================
       use_zram:
-        required: true
+        required: false
         type: boolean
         default: true
       use_bbg:
-        required: true
+        required: false
         type: boolean
         default: true
       use_net_enhance:
-        required: true
+        required: false
         type: boolean
         default: false
       use_kpm:
-        required: true
+        required: false
         type: boolean
         default: false
       use_rekernel:
@@ -94,7 +94,7 @@ on:
         type: boolean
         default: false
       enable_susfs:
-        required: true
+        required: false
         type: boolean
         default: true
       ksu_mode:
@@ -372,7 +372,9 @@ jobs:
             esac
           }
 
-          modules_input="$(printf '%s' "$CUSTOM_EXTERNAL_MODULES" | tr -d '\r')"
+          # 换行与 | 等价：workflow_dispatch 的 string 输入经常被粘贴成多行，
+          # 之前只按 | 切分会把第 2 条之后的模块静默丢弃
+          modules_input="$(printf '%s' "$CUSTOM_EXTERNAL_MODULES" | tr -d '\r' | tr '\n' '|')"
           manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
           : > "$manifest"
 
@@ -449,7 +451,22 @@ jobs:
             module_dir="$GITHUB_WORKSPACE/custom_external_module_$(printf '%02d' "$index")-$repo_name"
 
             echo "克隆自定义外部模块 #$index ($stage/$entry_kind): $repo_url"
-            git clone --depth 1 "$repo_url" "$module_dir"
+            clone_ok=false
+            for clone_attempt in 1 2 3; do
+              rm -rf -- "$module_dir"
+              if git clone --depth 1 "$repo_url" "$module_dir"; then
+                clone_ok=true
+                break
+              fi
+              if [ "$clone_attempt" -lt 3 ]; then
+                echo "::warning::克隆自定义外部模块失败（第 $clone_attempt/3 次），10 秒后重试: $repo_url"
+                sleep 10
+              fi
+            done
+            if [ "$clone_ok" != "true" ]; then
+              echo "::error::克隆自定义外部模块失败: $repo_url"
+              exit 1
+            fi
             echo "external module checkout #$index:"
             echo "  repo_url: $repo_url"
             echo "  module_dir: $module_dir"
@@ -1892,6 +1909,7 @@ jobs:
         env:
           CUSTOM_EXTERNAL_MODULE_STAGE: after_patch
           ABK_BUILD_ANDROID_VERSION: ${{ inputs.android_version }}
+          ABK_BUILD_KERNEL_VERSION: ${{ inputs.kernel_version }}
           ABK_BUILD_SUB_LEVEL: ${{ inputs.sub_level }}
           ABK_BUILD_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
           ABK_BUILD_REVISION: ${{ inputs.revision }}
@@ -1903,10 +1921,19 @@ jobs:
           ABK_FEATURE_USE_KPM: ${{ inputs.use_kpm }}
           ABK_FEATURE_USE_REKERNEL: ${{ inputs.use_rekernel }}
           ABK_FEATURE_ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          ABK_FEATURE_USE_NET_ENHANCE: ${{ inputs.use_net_enhance }}
+          ABK_FEATURE_USE_NOMOUNT: ${{ inputs.use_nomount }}
           ABK_FEATURE_SUPP_OP: ${{ inputs.supp_op }}
         run: |
           set -euo pipefail
-          export ABK_BUILD_KSU_BRANCH="${EFFECTIVE_KSU_BRANCH:-$ABK_BUILD_KSU_BRANCH}"
+          # BRANCH 由「确定 KernelSU 分支」写入 GITHUB_ENV（禁用KSU 时不存在）。
+          # 原写法 ${EFFECTIVE_KSU_BRANCH:-$ABK_BUILD_KSU_BRANCH} 在 set -u 下会因
+          # ABK_BUILD_KSU_BRANCH 从未定义而直接 abort（ABK_BUILD_KSU_BRANCH: unbound variable）。
+          ksu_branch_name="${BRANCH:-}"
+          ksu_branch_name="${ksu_branch_name#-s }"
+          export ABK_BUILD_KSU_BRANCH="${ABK_BUILD_KSU_BRANCH:-${EFFECTIVE_KSU_BRANCH:-$ksu_branch_name}}"
+          export ABK_KERNEL_ROOT="${KERNEL_ROOT:-}"
+          echo "外部模块执行环境: KSU 分支=${ABK_BUILD_KSU_BRANCH:-无} 内核根目录=${ABK_KERNEL_ROOT}"
 
           manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
           if [ ! -s "$manifest" ]; then
@@ -2075,7 +2102,50 @@ jobs:
             fi
           fi
 
-          [ -f ./common/build.config.gki ] && sed -i 's/check_defconfig//' ./common/build.config.gki
+          # 末行不能是裸 && 列表：文件不存在时整步会以 1 退出
+          if [ -f ./common/build.config.gki ]; then
+            sed -i 's/check_defconfig//' ./common/build.config.gki
+          fi
+
+      - name: 应用自定义内核选项
+        if: inputs.custom_kernel_options != ''
+        working-directory: ${{ env.KERNEL_ROOT }}
+        env:
+          CUSTOM_KERNEL_OPTIONS: ${{ inputs.custom_kernel_options }}
+        run: |
+          set -euo pipefail
+          # 每行一条 Kconfig 片段：CONFIG_X=y / CONFIG_X="str" / # CONFIG_X is not set
+          # 与已有条目冲突时以用户输入为准；必须在「编译内核」diff 出 fragment 之前写入
+          applied=0
+          while IFS= read -r raw; do
+            line="$(printf '%s' "$raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [ -n "$line" ] || continue
+            case "$line" in
+              "# CONFIG_"*" is not set") key="$(printf '%s' "$line" | sed -n 's/^# \(CONFIG_[A-Za-z0-9_]*\) is not set$/\1/p')" ;;
+              CONFIG_*=*) key="${line%%=*}" ;;
+              \#*)
+                echo "跳过注释行: $line"
+                continue
+                ;;
+              *)
+                echo "::error::自定义内核选项格式错误（应为 CONFIG_x=value 或 # CONFIG_x is not set）: $line"
+                exit 1
+                ;;
+            esac
+            if [ -z "${key:-}" ]; then
+              echo "::error::无法解析自定义内核选项: $line"
+              exit 1
+            fi
+            # 清掉同名旧条目（=y / =m / ="..." / # is not set 三种形态）
+            sed -i "\|^${key}=|d; \|^# ${key} is not set$|d" "$DEFCONFIG"
+            echo "$line" >> "$DEFCONFIG"
+            applied=$((applied + 1))
+          done <<< "$CUSTOM_KERNEL_OPTIONS"
+          if [ "$applied" -eq 0 ]; then
+            echo "::warning::自定义内核选项为空，未写入任何条目"
+          else
+            echo "已应用 $applied 条自定义内核选项"
+          fi
 
       - name: 添加 SUSFS 配置
         if: inputs.enable_susfs
@@ -2161,10 +2231,18 @@ jobs:
           ABK_FEATURE_USE_KPM: ${{ inputs.use_kpm }}
           ABK_FEATURE_USE_REKERNEL: ${{ inputs.use_rekernel }}
           ABK_FEATURE_ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          ABK_FEATURE_USE_NET_ENHANCE: ${{ inputs.use_net_enhance }}
+          ABK_FEATURE_USE_NOMOUNT: ${{ inputs.use_nomount }}
           ABK_FEATURE_SUPP_OP: ${{ inputs.supp_op }}
         run: |
           set -euo pipefail
-          export ABK_BUILD_KSU_BRANCH="${EFFECTIVE_KSU_BRANCH:-$ABK_BUILD_KSU_BRANCH}"
+          # 同 after_patch：BRANCH 来自 GITHUB_ENV，禁用KSU 时为定义不存在，
+          # 用 ${VAR:-} 兜底，避免 set -u 直接终止步骤
+          ksu_branch_name="${BRANCH:-}"
+          ksu_branch_name="${ksu_branch_name#-s }"
+          export ABK_BUILD_KSU_BRANCH="${ABK_BUILD_KSU_BRANCH:-${EFFECTIVE_KSU_BRANCH:-$ksu_branch_name}}"
+          export ABK_KERNEL_ROOT="${KERNEL_ROOT:-}"
+          echo "外部模块执行环境: KSU 分支=${ABK_BUILD_KSU_BRANCH:-无} 内核根目录=${ABK_KERNEL_ROOT}"
 
           manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
           if [ ! -s "$manifest" ]; then
@@ -2189,35 +2267,6 @@ jobs:
               export ABK_MODULE_ENTRY_KIND="${entry_kind:-module}"
               export ABK_MODULE_GROUP_REPO_URL="${group_repo_url:-}"
               export ABK_MODULE_CHILD_ID="${child_id:-}"
-              bash "$setup"
-            )
-            echo "::endgroup::"
-            executed=$((executed + 1))
-          done < "$manifest"
-
-          if [ "$executed" -eq 0 ]; then
-            echo "没有配置 $CUSTOM_EXTERNAL_MODULE_STAGE 阶段的自定义外部模块。"
-          fi
-          manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
-          if [ ! -s "$manifest" ]; then
-            echo "未找到自定义外部模块清单，跳过 $CUSTOM_EXTERNAL_MODULE_STAGE。"
-            exit 0
-          fi
-
-          executed=0
-          while IFS=$'\t' read -r stage module_dir repo_url; do
-            [ "$stage" = "$CUSTOM_EXTERNAL_MODULE_STAGE" ] || continue
-
-            setup="$module_dir/setup.sh"
-            if [ ! -f "$setup" ]; then
-              echo "::error::自定义外部模块缺少入口文件 setup.sh: $repo_url ($module_dir)"
-              exit 1
-            fi
-
-            chmod +x "$setup"
-            echo "::group::执行自定义外部模块 [$stage] $repo_url"
-            (
-              cd "$module_dir"
               bash "$setup"
             )
             echo "::endgroup::"
