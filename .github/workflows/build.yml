@@ -1892,7 +1892,6 @@ jobs:
         env:
           CUSTOM_EXTERNAL_MODULE_STAGE: after_patch
           ABK_BUILD_ANDROID_VERSION: ${{ inputs.android_version }}
-          ABK_BUILD_KERNEL_VERSION: ${{ inputs.kernel_version }}
           ABK_BUILD_SUB_LEVEL: ${{ inputs.sub_level }}
           ABK_BUILD_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
           ABK_BUILD_REVISION: ${{ inputs.revision }}
