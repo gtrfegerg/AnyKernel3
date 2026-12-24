@@ -117,6 +117,37 @@ on:
         required: false
         type: boolean
         default: false
+      # ==================== 内核源码提交 ====================
+      kernel_commit_override:
+        description: "可选：覆盖 LTS 内核提交（完整40位 SHA，不固定填 none）"
+        required: false
+        type: string
+        default: "none"
+      # ==================== 自定义外部模块 ====================
+      custom_external_modules:
+        required: false
+        type: string
+        default: ""
+      custom_kernel_options:
+        required: false
+        type: string
+        default: ""
+      manager_package:
+        required: false
+        type: string
+        default: ""
+      manager_cert_size:
+        required: false
+        type: string
+        default: ""
+      manager_cert_sha256:
+        required: false
+        type: string
+        default: ""
+      upload_aux_artifacts:
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   build-kernel:
@@ -154,6 +185,8 @@ jobs:
           echo "Droidspaces   : ${{ inputs.droidspaces }}"
           echo "NTSync        : ${{ inputs.droidspaces_ntsync }}"
           echo "产物上传模式  : ${{ inputs.artifact_upload_mode }}"
+          echo "外部模块      : ${{ inputs.custom_external_modules || '无'}}"
+          echo "源码提交      : ${{ inputs.kernel_commit_override || '自动（按补丁级别分支）' }}"         
           echo "========================================"
 
       - name: 清理磁盘空间
@@ -310,7 +343,134 @@ jobs:
           clone_with_retry https://github.com/ShirkNeko/SukiSU_patch.git SukiSU_patch
           echo "使用当前仓库补丁目录: $ZZH_PATCHES"
           clone_with_retry https://github.com/Numbersf/Action-Build.git Action-Build --depth=1
+      - name: 克隆自定义外部模块
+        if: inputs.custom_external_modules != ''
+        env:
+          CUSTOM_EXTERNAL_MODULES: ${{ inputs.custom_external_modules }}
+        run: |
+          set -euo pipefail
 
+          trim() {
+            sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+          }
+
+          normalize_stage() {
+            local raw="$1"
+            local stage
+            stage=$(printf '%s' "$raw" | tr '[:upper:] -' '[:lower:]__')
+            case "$stage" in
+              after_patch)
+                printf '%s\n' "after_patch"
+                ;;
+              before_build|befor_build)
+                printf '%s\n' "before_build"
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          modules_input="$(printf '%s' "$CUSTOM_EXTERNAL_MODULES" | tr -d '\r')"
+          manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
+          : > "$manifest"
+
+          if [ -z "$(printf '%s' "$modules_input" | trim)" ]; then
+            echo "已启用自定义外部模块，但未配置模块字符串，跳过克隆。"
+            exit 0
+          fi
+
+          IFS='|' read -r -a module_blocks <<< "$modules_input"
+          index=0
+          for block in "${module_blocks[@]}"; do
+            block="$(printf '%s' "$block" | trim)"
+            [ -n "$block" ] || continue
+
+            if [[ "$block" != *";"* ]]; then
+              echo "::error::自定义外部模块格式错误，缺少分号: $block"
+              exit 1
+            fi
+
+            lhs="$(printf '%s' "${block%%;*}" | trim)"
+            stage_raw="$(printf '%s' "${block#*;}" | trim)"
+            entry_kind="module"
+            group_repo_url=""
+            child_id=""
+
+            case "$lhs" in
+              module:*)
+                repo_url="$(printf '%s' "${lhs#module:}" | trim)"
+                ;;
+              set:*)
+                descriptor="$(printf '%s' "${lhs#set:}" | trim)"
+                if [[ "$descriptor" != *"#"* ]]; then
+                  echo "::error::模块集格式错误，缺少子模块 id: $block"
+                  exit 1
+                fi
+                group_repo_url="$(printf '%s' "${descriptor%%#*}" | trim)"
+                child_id="$(printf '%s' "${descriptor#*#}" | trim)"
+                repo_url="$group_repo_url"
+                entry_kind="module_set_child"
+                ;;
+              *)
+                repo_url="$lhs"
+                ;;
+            esac
+
+            if [ -z "$repo_url" ] || [ -z "$stage_raw" ]; then
+              echo "::error::自定义外部模块格式错误，链接或阶段为空: $block"
+              exit 1
+            fi
+
+            if [ "$entry_kind" = "module_set_child" ] && [ -z "$child_id" ]; then
+              echo "::error::模块集子模块 id 不能为空: $block"
+              exit 1
+            fi
+
+            case "$repo_url" in
+              http://*|https://*|git://*|ssh://*|git@*) ;;
+              *)
+                echo "::error::自定义外部模块链接不支持: $repo_url"
+                exit 1
+                ;;
+            esac
+
+            if ! stage="$(normalize_stage "$stage_raw")"; then
+              echo "::error::自定义外部模块阶段不支持: $stage_raw（仅支持 after_patch / before_build）"
+              exit 1
+            fi
+
+            index=$((index + 1))
+            repo_name="${repo_url##*/}"
+            repo_name="${repo_name%.git}"
+            repo_name="$(printf '%s' "$repo_name" | sed 's/[^A-Za-z0-9._-]/_/g')"
+            [ -n "$repo_name" ] || repo_name="module"
+            module_dir="$GITHUB_WORKSPACE/custom_external_module_$(printf '%02d' "$index")-$repo_name"
+
+            echo "克隆自定义外部模块 #$index ($stage/$entry_kind): $repo_url"
+            git clone --depth 1 "$repo_url" "$module_dir"
+            echo "external module checkout #$index:"
+            echo "  repo_url: $repo_url"
+            echo "  module_dir: $module_dir"
+            echo "  head_sha: $(git -C "$module_dir" rev-parse HEAD)"
+            echo "  branch: $(git -C "$module_dir" branch --show-current || true)"
+            echo "  origin: $(git -C "$module_dir" remote get-url origin)"
+            echo "  head_log: $(git -C "$module_dir" log -1 --oneline)"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+              "$stage" \
+              "$module_dir" \
+              "$repo_url" \
+              "$entry_kind" \
+              "$group_repo_url" \
+              "$child_id" >> "$manifest"
+          done
+
+          if [ ! -s "$manifest" ]; then
+            echo "未解析到有效自定义外部模块。"
+          else
+            echo "自定义外部模块清单:"
+            cut -f1,3 "$manifest"
+          fi
       - name: 初始化并同步内核源码
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
