@@ -126,16 +126,31 @@ on:
         default: "none"
 
       # ==================== 自定义外部模块 ====================
-      use_custom_external_modules:
-        description: "启用自定义外部模块注入（模块仓库根目录需提供 setup.sh）"
-        required: false
-        type: boolean
-        default: false
       custom_external_modules:
-        description: "自定义外部模块（链接;阶段，用 | 分隔多个，如 https://github.com/user/mod;after_patch|https://github.com/user/mod2;before_build）"
         required: false
         type: string
         default: ""
+      custom_kernel_options:
+        required: false
+        type: string
+        default: ""
+      manager_package:
+        required: false
+        type: string
+        default: ""
+      manager_cert_size:
+        required: false
+        type: string
+        default: ""
+      manager_cert_sha256:
+        required: false
+        type: string
+        default: ""
+      upload_aux_artifacts:
+        required: false
+        type: boolean
+        default: true
+
 
 jobs:
   build-kernel:
@@ -333,9 +348,9 @@ jobs:
           clone_with_retry https://github.com/ShirkNeko/SukiSU_patch.git SukiSU_patch
           echo "使用当前仓库补丁目录: $ZZH_PATCHES"
           clone_with_retry https://github.com/Numbersf/Action-Build.git Action-Build --depth=1
-
+      
       - name: 克隆自定义外部模块
-        if: inputs.use_custom_external_modules
+        if: inputs.custom_external_modules != ''
         env:
           CUSTOM_EXTERNAL_MODULES: ${{ inputs.custom_external_modules }}
         run: |
@@ -362,29 +377,6 @@ jobs:
             esac
           }
 
-          # 外部模块仓库托管在第三方站点，瞬时网络错误常见；失败后清理残留并重试 3 次
-          clone_module() {
-            local repository="$1" destination="$2"
-            local attempt delay rc=1
-            for attempt in 1 2 3; do
-              echo "克隆 $repository（第 $attempt/3 次）..."
-              rm -rf -- "$destination" || return 1
-              if git clone --depth 1 "$repository" "$destination"; then
-                return 0
-              else
-                rc=$?
-              fi
-              if [ "$attempt" -lt 3 ]; then
-                delay=$((10 * attempt + RANDOM % 10))
-                echo "::warning::克隆 $repository 失败（退出码 $rc），${delay} 秒后重试"
-                sleep "$delay" || return 1
-              fi
-            done
-            rm -rf -- "$destination" || return 1
-            echo "克隆 $repository 失败，已用尽 3 次尝试（退出码 $rc）" >&2
-            return "$rc"
-          }
-
           modules_input="$(printf '%s' "$CUSTOM_EXTERNAL_MODULES" | tr -d '\r')"
           manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
           : > "$manifest"
@@ -405,11 +397,39 @@ jobs:
               exit 1
             fi
 
-            repo_url="$(printf '%s' "${block%%;*}" | trim)"
+            lhs="$(printf '%s' "${block%%;*}" | trim)"
             stage_raw="$(printf '%s' "${block#*;}" | trim)"
+            entry_kind="module"
+            group_repo_url=""
+            child_id=""
+
+            case "$lhs" in
+              module:*)
+                repo_url="$(printf '%s' "${lhs#module:}" | trim)"
+                ;;
+              set:*)
+                descriptor="$(printf '%s' "${lhs#set:}" | trim)"
+                if [[ "$descriptor" != *"#"* ]]; then
+                  echo "::error::模块集格式错误，缺少子模块 id: $block"
+                  exit 1
+                fi
+                group_repo_url="$(printf '%s' "${descriptor%%#*}" | trim)"
+                child_id="$(printf '%s' "${descriptor#*#}" | trim)"
+                repo_url="$group_repo_url"
+                entry_kind="module_set_child"
+                ;;
+              *)
+                repo_url="$lhs"
+                ;;
+            esac
 
             if [ -z "$repo_url" ] || [ -z "$stage_raw" ]; then
               echo "::error::自定义外部模块格式错误，链接或阶段为空: $block"
+              exit 1
+            fi
+
+            if [ "$entry_kind" = "module_set_child" ] && [ -z "$child_id" ]; then
+              echo "::error::模块集子模块 id 不能为空: $block"
               exit 1
             fi
 
@@ -433,9 +453,22 @@ jobs:
             [ -n "$repo_name" ] || repo_name="module"
             module_dir="$GITHUB_WORKSPACE/custom_external_module_$(printf '%02d' "$index")-$repo_name"
 
-            echo "克隆自定义外部模块 #$index ($stage): $repo_url"
-            clone_module "$repo_url" "$module_dir"
-            printf '%s\t%s\t%s\n' "$stage" "$module_dir" "$repo_url" >> "$manifest"
+            echo "克隆自定义外部模块 #$index ($stage/$entry_kind): $repo_url"
+            git clone --depth 1 "$repo_url" "$module_dir"
+            echo "external module checkout #$index:"
+            echo "  repo_url: $repo_url"
+            echo "  module_dir: $module_dir"
+            echo "  head_sha: $(git -C "$module_dir" rev-parse HEAD)"
+            echo "  branch: $(git -C "$module_dir" branch --show-current || true)"
+            echo "  origin: $(git -C "$module_dir" remote get-url origin)"
+            echo "  head_log: $(git -C "$module_dir" log -1 --oneline)"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+              "$stage" \
+              "$module_dir" \
+              "$repo_url" \
+              "$entry_kind" \
+              "$group_repo_url" \
+              "$child_id" >> "$manifest"
           done
 
           if [ ! -s "$manifest" ]; then
@@ -1881,8 +1914,8 @@ jobs:
           echo "::error::Re-Kernel 集成失败"
           exit 1
 
-      - name: 执行自定义外部模块 (after_patch)
-        if: inputs.use_custom_external_modules
+       - name: 执行自定义外部模块 (after_patch)
+        if: inputs.custom_external_modules != ''
         env:
           CUSTOM_EXTERNAL_MODULE_STAGE: after_patch
           ABK_BUILD_ANDROID_VERSION: ${{ inputs.android_version }}
@@ -1891,32 +1924,24 @@ jobs:
           ABK_BUILD_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
           ABK_BUILD_REVISION: ${{ inputs.revision }}
           ABK_BUILD_KSU_VARIANT: ${{ inputs.ksu_variant }}
-          # 本仓库没有 ksu_branch 入参，用构建通道（正式 / 最新）作为等价标识
-          ABK_BUILD_KSU_BRANCH: ${{ inputs.build_channel }}
-          ABK_BUILD_KSU_COMMIT: ${{ inputs.ksu_commit }}
+          ABK_BUILD_KSU_BRANCH: ${{ inputs.ksu_branch }}
           ABK_BUILD_VERSION: ${{ inputs.version }}
           ABK_BUILD_TIME: ${{ inputs.build_time }}
-          # 本仓库的虚拟化能力即 Droidspaces 槽位
-          ABK_BUILD_VIRTUALIZATION_SUPPORT: ${{ inputs.droidspaces }}
-          ABK_BUILD_ZRAM_EXTRA_ALGOS: ""
-          # 本仓库支持把内核源码固定到 kernel/common 的指定提交
-          ABK_BUILD_KERNEL_COMMIT: ${{ inputs.kernel_commit_override }}
+          ABK_BUILD_VIRTUALIZATION_SUPPORT: ${{ inputs.virtualization_support }}
+          ABK_BUILD_ZRAM_EXTRA_ALGOS: ${{ inputs.zram_extra_algos }}
           ABK_FEATURE_USE_ZRAM: ${{ inputs.use_zram }}
           ABK_FEATURE_USE_BBG: ${{ inputs.use_bbg }}
-          # 本仓库没有 DDK 防格机 LSM 选项
-          ABK_FEATURE_USE_DDK: false
-          ABK_FEATURE_USE_NTSYNC: ${{ inputs.droidspaces_ntsync }}
-          ABK_FEATURE_USE_NETWORKING: ${{ inputs.use_net_enhance }}
+          ABK_FEATURE_USE_DDK: ${{ inputs.use_ddk }}
+          ABK_FEATURE_USE_NTSYNC: ${{ inputs.use_ntsync }}
+          ABK_FEATURE_USE_NETWORKING: ${{ inputs.use_networking }}
           ABK_FEATURE_USE_KPM: ${{ inputs.use_kpm }}
           ABK_FEATURE_USE_REKERNEL: ${{ inputs.use_rekernel }}
-          ABK_FEATURE_USE_NOMOUNT: ${{ inputs.use_nomount }}
-          ABK_FEATURE_CVE_2026_43499: ${{ inputs.cve_2026_43499_patch }}
           ABK_FEATURE_ENABLE_SUSFS: ${{ inputs.enable_susfs }}
           ABK_FEATURE_SUPP_OP: ${{ inputs.supp_op }}
-          # 本仓库 ZRAM 没有「完整算法」开关
-          ABK_FEATURE_ZRAM_FULL_ALGO: false
+          ABK_FEATURE_ZRAM_FULL_ALGO: ${{ inputs.zram_full_algo }}
         run: |
           set -euo pipefail
+          export ABK_BUILD_KSU_BRANCH="${EFFECTIVE_KSU_BRANCH:-$ABK_BUILD_KSU_BRANCH}"
 
           manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
           if [ ! -s "$manifest" ]; then
@@ -1925,7 +1950,7 @@ jobs:
           fi
 
           executed=0
-          while IFS=$'\t' read -r stage module_dir repo_url; do
+          while IFS=$'\t' read -r stage module_dir repo_url entry_kind group_repo_url child_id; do
             [ "$stage" = "$CUSTOM_EXTERNAL_MODULE_STAGE" ] || continue
 
             setup="$module_dir/setup.sh"
@@ -1938,6 +1963,18 @@ jobs:
             echo "::group::执行自定义外部模块 [$stage] $repo_url"
             (
               cd "$module_dir"
+              echo "external module execution context:"
+              echo "  repo_url: $repo_url"
+              echo "  module_dir: $module_dir"
+              echo "  entry_kind: ${entry_kind:-module}"
+              echo "  child_id: ${child_id:-}"
+              echo "  head_sha: $(git rev-parse HEAD)"
+              echo "  branch: $(git branch --show-current || true)"
+              echo "  origin: $(git remote get-url origin)"
+              echo "  head_log: $(git log -1 --oneline)"
+              export ABK_MODULE_ENTRY_KIND="${entry_kind:-module}"
+              export ABK_MODULE_GROUP_REPO_URL="${group_repo_url:-}"
+              export ABK_MODULE_CHILD_ID="${child_id:-}"
               bash "$setup"
             )
             echo "::endgroup::"
@@ -1947,7 +1984,6 @@ jobs:
           if [ "$executed" -eq 0 ]; then
             echo "没有配置 $CUSTOM_EXTERNAL_MODULE_STAGE 阶段的自定义外部模块。"
           fi
-
 
       - name: 配置内核选项
         working-directory: ${{ env.KERNEL_ROOT }}
@@ -2203,7 +2239,7 @@ jobs:
           fi
           
       - name: 执行自定义外部模块 (before_build)
-        if: inputs.use_custom_external_modules
+        if: inputs.custom_external_modules != ''
         env:
           CUSTOM_EXTERNAL_MODULE_STAGE: before_build
           ABK_BUILD_ANDROID_VERSION: ${{ inputs.android_version }}
@@ -2212,33 +2248,57 @@ jobs:
           ABK_BUILD_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
           ABK_BUILD_REVISION: ${{ inputs.revision }}
           ABK_BUILD_KSU_VARIANT: ${{ inputs.ksu_variant }}
-          # 本仓库没有 ksu_branch 入参，用构建通道（正式 / 最新）作为等价标识
-          ABK_BUILD_KSU_BRANCH: ${{ inputs.build_channel }}
-          ABK_BUILD_KSU_COMMIT: ${{ inputs.ksu_commit }}
+          ABK_BUILD_KSU_BRANCH: ${{ inputs.ksu_branch }}
           ABK_BUILD_VERSION: ${{ inputs.version }}
           ABK_BUILD_TIME: ${{ inputs.build_time }}
-          # 本仓库的虚拟化能力即 Droidspaces 槽位
-          ABK_BUILD_VIRTUALIZATION_SUPPORT: ${{ inputs.droidspaces }}
-          ABK_BUILD_ZRAM_EXTRA_ALGOS: ""
-          # 本仓库支持把内核源码固定到 kernel/common 的指定提交
-          ABK_BUILD_KERNEL_COMMIT: ${{ inputs.kernel_commit_override }}
+          ABK_BUILD_VIRTUALIZATION_SUPPORT: ${{ inputs.virtualization_support }}
+          ABK_BUILD_ZRAM_EXTRA_ALGOS: ${{ inputs.zram_extra_algos }}
           ABK_FEATURE_USE_ZRAM: ${{ inputs.use_zram }}
           ABK_FEATURE_USE_BBG: ${{ inputs.use_bbg }}
-          # 本仓库没有 DDK 防格机 LSM 选项
-          ABK_FEATURE_USE_DDK: false
-          ABK_FEATURE_USE_NTSYNC: ${{ inputs.droidspaces_ntsync }}
-          ABK_FEATURE_USE_NETWORKING: ${{ inputs.use_net_enhance }}
+          ABK_FEATURE_USE_DDK: ${{ inputs.use_ddk }}
+          ABK_FEATURE_USE_NTSYNC: ${{ inputs.use_ntsync }}
+          ABK_FEATURE_USE_NETWORKING: ${{ inputs.use_networking }}
           ABK_FEATURE_USE_KPM: ${{ inputs.use_kpm }}
           ABK_FEATURE_USE_REKERNEL: ${{ inputs.use_rekernel }}
-          ABK_FEATURE_USE_NOMOUNT: ${{ inputs.use_nomount }}
-          ABK_FEATURE_CVE_2026_43499: ${{ inputs.cve_2026_43499_patch }}
           ABK_FEATURE_ENABLE_SUSFS: ${{ inputs.enable_susfs }}
           ABK_FEATURE_SUPP_OP: ${{ inputs.supp_op }}
-          # 本仓库 ZRAM 没有「完整算法」开关
-          ABK_FEATURE_ZRAM_FULL_ALGO: false
+          ABK_FEATURE_ZRAM_FULL_ALGO: ${{ inputs.zram_full_algo }}
         run: |
           set -euo pipefail
+          export ABK_BUILD_KSU_BRANCH="${EFFECTIVE_KSU_BRANCH:-$ABK_BUILD_KSU_BRANCH}"
 
+          manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
+          if [ ! -s "$manifest" ]; then
+            echo "未找到自定义外部模块清单，跳过 $CUSTOM_EXTERNAL_MODULE_STAGE。"
+            exit 0
+          fi
+
+          executed=0
+          while IFS=$'\t' read -r stage module_dir repo_url entry_kind group_repo_url child_id; do
+            [ "$stage" = "$CUSTOM_EXTERNAL_MODULE_STAGE" ] || continue
+
+            setup="$module_dir/setup.sh"
+            if [ ! -f "$setup" ]; then
+              echo "::error::自定义外部模块缺少入口文件 setup.sh: $repo_url ($module_dir)"
+              exit 1
+            fi
+
+            chmod +x "$setup"
+            echo "::group::执行自定义外部模块 [$stage] $repo_url"
+            (
+              cd "$module_dir"
+              export ABK_MODULE_ENTRY_KIND="${entry_kind:-module}"
+              export ABK_MODULE_GROUP_REPO_URL="${group_repo_url:-}"
+              export ABK_MODULE_CHILD_ID="${child_id:-}"
+              bash "$setup"
+            )
+            echo "::endgroup::"
+            executed=$((executed + 1))
+          done < "$manifest"
+
+          if [ "$executed" -eq 0 ]; then
+            echo "没有配置 $CUSTOM_EXTERNAL_MODULE_STAGE 阶段的自定义外部模块。"
+          fi
           manifest="$CUSTOM_EXTERNAL_MODULES_MANIFEST"
           if [ ! -s "$manifest" ]; then
             echo "未找到自定义外部模块清单，跳过 $CUSTOM_EXTERNAL_MODULE_STAGE。"
